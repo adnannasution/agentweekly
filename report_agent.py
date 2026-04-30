@@ -346,7 +346,7 @@ def generate_weekly_report(data: dict) -> str:
     data_str = json.dumps(data, ensure_ascii=False, default=str, indent=2)
     tgl_susun = now_wib.strftime("%A, %d %B %Y | %H.%M")
 
-    prompt = f"""Kamu adalah sistem pelaporan otomatis Weekly Executive Review untuk operasional kilang minyak (PRISMA).
+    prompt = f"""Kamu adalah sistem pelaporan otomatis Weekly Executive Review untuk operasional kilang minyak.
 
 Laporan dibuat pada : {tgl_susun} WIB
 Catatan             : Semua data diambil dari snapshot TERBARU masing-masing tabel (bukan filter tanggal hari ini).
@@ -505,7 +505,7 @@ Mohon tim terkait menyampaikan *update mingguan berbasis asset number* untuk ite
 🟡 Perlu perhatian
 🟠 Perlu tindak lanjut
 🔴 Perlu perhatian manajemen segera
-_Auto-generated · PRISMA Weekly Report Agent_"""
+_Auto-generated · Weekly Report Agent_"""
 
     return ask_llm(prompt)
 
@@ -581,7 +581,7 @@ def _schedule_weekly():
 # ─── MAIN ─────────────────────────────────────────────────────────────────────
 def main():
     print("=" * 55)
-    print("  PRISMA Weekly Executive Review Agent")
+    print("  Weekly Report Executive Review Agent")
     print("=" * 55)
     print(f"  DB       : {'✅' if DATABASE_URL else '❌ Missing'}")
     print(f"  Fonnte   : {'✅' if FONNTE_TOKEN else '❌ Missing'}")
