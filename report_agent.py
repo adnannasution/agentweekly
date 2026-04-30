@@ -5,6 +5,10 @@ Weekly Executive Review Agent
 - Generate report via Dinoiki (OpenAI-compatible endpoint)
 - Kirim WhatsApp via Fonnte setiap Senin jam 06.00 WIB (default)
 - Format: WEEKLY EXECUTIVE REVIEW — 8 seksi (format WhatsApp bold)
+
+Strategi ambil data:
+  Semua tabel → ambil MAX(kolom_tanggal) = laporan terbaru = laporan minggu itu.
+  Untuk trend → ambil 2 snapshot terbaru (current vs sebelumnya).
 """
 
 import os, time, json, requests, psycopg2, psycopg2.extras, schedule
@@ -54,14 +58,11 @@ def q(sql, params=None):
 
 # ─── DATA GATHERING ───────────────────────────────────────────────────────────
 def gather_weekly_data():
-    now_wib       = datetime.now(WIB)
-    today         = now_wib.date()
-    week_ago      = today - timedelta(days=7)
-    two_weeks_ago = today - timedelta(days=14)
-
     data = {}
 
-    # 1. BAD ACTOR — periode terbaru + periode sebelumnya (trend)
+    # 1. BAD ACTOR
+    # current  → periode terbaru (= laporan minggu ini)
+    # prev     → periode sebelumnya (= laporan minggu lalu, untuk trend)
     data["bad_actor_current"] = q("""
         SELECT ru, tag_number, status, problem, action_plan,
                progress, target_date, periode
@@ -83,25 +84,32 @@ def gather_weekly_data():
         LIMIT 30
     """)
 
-    # 2. ICU — minggu ini vs minggu lalu
+    # 2. ICU
+    # current  → report_date terbaru (= laporan minggu ini)
+    # prev     → report_date terbaru sebelumnya (= laporan minggu lalu, untuk trend)
     data["icu_current"] = q("""
         SELECT ru, tag_no, icu_status, issue, mitigation,
                progress, target_closed, report_date
         FROM icu_monitoring
-        WHERE report_date >= %s
+        WHERE report_date = (SELECT MAX(report_date) FROM icu_monitoring)
           AND LOWER(COALESCE(icu_status,'')) NOT IN ('closed','resolved','selesai')
         ORDER BY ru, tag_no
         LIMIT 25
-    """, (week_ago,))
+    """)
 
-    data["icu_prev_count"] = q("""
-        SELECT COUNT(*) AS cnt
+    data["icu_prev"] = q("""
+        SELECT ru, tag_no, icu_status, issue, progress, report_date
         FROM icu_monitoring
-        WHERE report_date >= %s AND report_date < %s
+        WHERE report_date = (
+            SELECT MAX(report_date) FROM icu_monitoring
+            WHERE report_date < (SELECT MAX(report_date) FROM icu_monitoring)
+        )
           AND LOWER(COALESCE(icu_status,'')) NOT IN ('closed','resolved','selesai')
-    """, (two_weeks_ago, week_ago))
+        ORDER BY ru, tag_no
+        LIMIT 25
+    """)
 
-    # 3. ZERO CLAMP — masih terpasang
+    # 3. ZERO CLAMP — semua yang masih terpasang
     data["zero_clamp"] = q("""
         SELECT ru, area, unit, tag_no_ln, services, description,
                type_damage, tanggal_dipasang, tanggal_rencana_perbaikan,
@@ -112,7 +120,7 @@ def gather_weekly_data():
         LIMIT 20
     """)
 
-    # 4. PIPELINE — rem_life rendah atau ada temp repair
+    # 4. PIPELINE — bulan+tahun terbaru
     data["pipeline"] = q("""
         SELECT refinery_unit, tag_number, fluida_service, nps,
                from_location, to_location, last_measured_thickness,
@@ -121,16 +129,17 @@ def gather_weekly_data():
         FROM pipeline_inspection
         WHERE tahun = (SELECT MAX(tahun) FROM pipeline_inspection)
           AND bulan = (
-              SELECT bulan FROM pipeline_inspection
+              SELECT MAX(bulan) FROM pipeline_inspection
               WHERE tahun = (SELECT MAX(tahun) FROM pipeline_inspection)
-              ORDER BY bulan DESC LIMIT 1
           )
           AND (rem_life_years < 3 OR jumlah_temporary_repair > 0)
         ORDER BY rem_life_years ASC NULLS LAST
         LIMIT 20
     """)
 
-    # 5. PAF — warning + bulan sebelumnya untuk trend
+    # 5. PAF
+    # current  → code_current = 1
+    # prev     → code_current = 0 dengan month_update terbaru (untuk trend)
     data["paf_current"] = q("""
         SELECT ru, type, target_realisasi, value, plan_unplan,
                month_update, color
@@ -145,14 +154,12 @@ def gather_weekly_data():
         SELECT ru, type, value, color, month_update
         FROM paf
         WHERE code_current = 0
-          AND month_update = (
-              SELECT MAX(month_update) FROM paf WHERE code_current = 0
-          )
+          AND month_update = (SELECT MAX(month_update) FROM paf WHERE code_current = 0)
         ORDER BY ru, type
         LIMIT 25
     """)
 
-    # 6. ISSUE PAF — isu aktif
+    # 6. ISSUE PAF — code_current = 1
     data["issue_paf"] = q("""
         SELECT ru, type, date, issue, month_update
         FROM issue_paf
@@ -161,7 +168,7 @@ def gather_weekly_data():
         LIMIT 20
     """)
 
-    # 7. POWER & UTILITY — status tidak normal
+    # 7. POWER & UTILITY — code_current = 1, status tidak normal
     data["power_utility"] = q("""
         SELECT refinery_unit, type_equipment, equipment,
                status_operation, status_n0, average_actual,
@@ -173,7 +180,7 @@ def gather_weekly_data():
         LIMIT 20
     """)
 
-    # 8. CRITICAL EQUIPMENT UTL — ada highlight issue
+    # 8. CRITICAL EQUIPMENT UTL — code_current = 1
     data["critical_utl"] = q("""
         SELECT refinery_unit, type_equipment, highlight_issue,
                corrective_action, target_corrective, traffic_corrective,
@@ -185,7 +192,7 @@ def gather_weekly_data():
         LIMIT 15
     """)
 
-    # 9. READINESS JETTY — ada concern
+    # 9. READINESS JETTY — month_update terbaru, ada concern
     data["readiness_jetty"] = q("""
         SELECT refinery_unit, area, unit, tag_no, status_operation,
                status_tuks, expired_tuks, status_ijin_ops, expired_ijin_ops,
@@ -204,7 +211,7 @@ def gather_weekly_data():
         LIMIT 15
     """)
 
-    # 10. WORKPLAN JETTY — belum done
+    # 10. WORKPLAN JETTY — month_update terbaru, belum done
     data["workplan_jetty"] = q("""
         SELECT refinery_unit, area, unit, tag_no, item,
                status_item, remark, rtl_action_plan,
@@ -216,7 +223,7 @@ def gather_weekly_data():
         LIMIT 20
     """)
 
-    # 11. READINESS TANK — ada issue
+    # 11. READINESS TANK — month_update terbaru, ada issue
     data["readiness_tank"] = q("""
         SELECT refinery_unit, area, unit, tag_number,
                type_tangki, service_tangki, prioritas, status_operational,
@@ -235,7 +242,7 @@ def gather_weekly_data():
         LIMIT 20
     """)
 
-    # 12. WORKPLAN TANK — belum done
+    # 12. WORKPLAN TANK — month_update terbaru, belum done
     data["workplan_tank"] = q("""
         SELECT unit, tag_no, item, remark, rtl_action_plan,
                target, keterangan, status_rtl, month_update
@@ -246,7 +253,7 @@ def gather_weekly_data():
         LIMIT 20
     """)
 
-    # 13. READINESS SPM — ada issue
+    # 13. READINESS SPM — month_update terbaru, ada issue
     data["readiness_spm"] = q("""
         SELECT refinery_unit, area, unit, tag_no, status_operation,
                status_laik_operasi, expired_laik_operasi,
@@ -265,7 +272,7 @@ def gather_weekly_data():
         LIMIT 15
     """)
 
-    # 14. ATG — ada issue
+    # 14. ATG — month_update terbaru, ada issue
     data["atg"] = q("""
         SELECT refinery_unit, tag_no_tangki, tag_no_atg,
                status_atg, status_interkoneksi_atg,
@@ -281,7 +288,7 @@ def gather_weekly_data():
         LIMIT 20
     """)
 
-    # 15. MONITORING OPERASI — ada limitasi/deviasi
+    # 15. MONITORING OPERASI — code_current = 1, ada limitasi/deviasi
     data["monitoring_operasi"] = q("""
         SELECT refinery_unit, unit_proses, unit, actual, target_sts,
                plant_readiness, limitasi_alert_process, mitigasi_process,
@@ -296,59 +303,59 @@ def gather_weekly_data():
         LIMIT 20
     """)
 
-    data["_meta"] = {
-        "period_start": str(week_ago),
-        "period_end":   str(today),
-        "generated_at": now_wib.isoformat(),
-    }
-
     return data
 
 
 # ─── REPORT GENERATION ────────────────────────────────────────────────────────
 def generate_weekly_report(data: dict) -> str:
-    now_wib  = datetime.now(WIB)
-    week_ago = now_wib - timedelta(days=7)
+    now_wib = datetime.now(WIB)
 
-    # Hitung trend bad actor minggu ini vs minggu lalu
+    # Hitung trend bad actor: current vs prev
     curr_tags = {r["tag_number"] for r in data.get("bad_actor_current", [])}
     prev_tags = {r["tag_number"] for r in data.get("bad_actor_prev", [])}
-    recurring = curr_tags & prev_tags
-    new_items = curr_tags - prev_tags
-    resolved  = prev_tags - curr_tags
+    recurring = sorted(curr_tags & prev_tags)   # muncul di kedua periode
+    new_items = sorted(curr_tags - prev_tags)   # baru muncul minggu ini
+    resolved  = sorted(prev_tags - curr_tags)   # tidak muncul lagi (kemungkinan resolved)
 
-    icu_curr = len(data.get("icu_current", []))
-    icu_prev = int((data.get("icu_prev_count") or [{}])[0].get("cnt", 0))
+    # Hitung trend ICU: current vs prev
+    icu_curr  = len(data.get("icu_current", []))
+    icu_prev  = len(data.get("icu_prev", []))
+    icu_trend = "memburuk" if icu_curr > icu_prev else ("membaik" if icu_curr < icu_prev else "stagnan")
+
+    # Ambil info tanggal laporan dari data
+    periode_bad_actor = ""
+    if data.get("bad_actor_current"):
+        periode_bad_actor = str(data["bad_actor_current"][0].get("periode", ""))
+
+    report_date_icu = ""
+    if data.get("icu_current"):
+        report_date_icu = str(data["icu_current"][0].get("report_date", ""))
 
     trend_context = {
-        "bad_actor_recurring_tags":    sorted(recurring),
-        "bad_actor_new_this_week":     sorted(new_items),
-        "bad_actor_possibly_resolved": sorted(resolved),
-        "icu_open_this_week":          icu_curr,
-        "icu_open_prev_week":          icu_prev,
-        "icu_trend": (
-            "memburuk" if icu_curr > icu_prev
-            else "membaik" if icu_curr < icu_prev
-            else "stagnan"
-        ),
+        "bad_actor_periode_laporan": periode_bad_actor,
+        "bad_actor_recurring_tags": recurring,
+        "bad_actor_new_this_period": new_items,
+        "bad_actor_possibly_resolved": resolved,
+        "icu_report_date": report_date_icu,
+        "icu_open_current": icu_curr,
+        "icu_open_prev": icu_prev,
+        "icu_trend": icu_trend,
     }
 
     summary  = {k: len(v) if isinstance(v, list) else v for k, v in data.items()}
     data_str = json.dumps(data, ensure_ascii=False, default=str, indent=2)
-
-    tgl_awal  = week_ago.strftime("%d %B %Y")
-    tgl_akhir = now_wib.strftime("%d %B %Y")
     tgl_susun = now_wib.strftime("%A, %d %B %Y | %H.%M")
 
     prompt = f"""Kamu adalah sistem pelaporan otomatis Weekly Executive Review untuk operasional kilang minyak (PRISMA).
 
-Periode Laporan : {tgl_awal} s.d. {tgl_akhir}
-Disusun pada    : {tgl_susun} WIB
+Laporan dibuat pada : {tgl_susun} WIB
+Catatan             : Semua data diambil dari snapshot TERBARU masing-masing tabel (bukan filter tanggal hari ini).
+                      Tanggal periode laporan → lihat dari field tanggal di data (periode / report_date / month_update).
 
-JUMLAH ITEM PER SEKSI:
+JUMLAH ITEM PER TABEL:
 {json.dumps(summary, indent=2)}
 
-ANALISA TREND MINGGU INI vs MINGGU LALU:
+ANALISA TREND (current vs periode sebelumnya):
 {json.dumps(trend_context, ensure_ascii=False, indent=2)}
 
 DATA LENGKAP DARI DATABASE:
@@ -357,15 +364,16 @@ DATA LENGKAP DARI DATABASE:
 INSTRUKSI PENTING:
 - Tulis dalam Bahasa Indonesia formal.
 - Gunakan tag number / asset number SPESIFIK dari data. Jangan mengarang data.
-- Gunakan format bold WhatsApp dengan tanda bintang (*teks*) persis seperti template di bawah.
-- Berikan analisa trend berdasarkan perbandingan data aktual.
+- Periode laporan → baca dari field tanggal di data (contoh: periode bad_actor, report_date icu, month_update readiness).
+- Gunakan format bold WhatsApp dengan tanda bintang (*teks*) persis seperti template.
+- Analisa trend berdasarkan perbandingan data aktual current vs prev.
 - Untuk Seksi 6 (Budget Signal), gunakan data workplan_jetty dan workplan_tank sebagai proxy progres program.
 - Isi SEMUA 8 seksi. Maksimal 5500 karakter total.
 
 FORMAT WAJIB (ikuti persis termasuk bold, emoji, dan garis ━):
 
 *📘 WEEKLY EXECUTIVE REVIEW*
-*🗓️ Periode: {tgl_awal} s.d. {tgl_akhir}*
+*🗓️ Periode: [ambil dari tanggal di data]*
 *⏰ Disusun pada: {tgl_susun} WIB*
 
 *🏭 Ringkasan Eksekutif Mingguan*
@@ -405,7 +413,7 @@ FORMAT WAJIB (ikuti persis termasuk bold, emoji, dan garis ━):
 * [TAG_4] → [isu singkat]
 
 *Perubahan dibanding minggu lalu:*
-* *Membaik:* [asset/area atau "tidak ada perubahan signifikan"]
+* *Membaik:* [asset/area]
 * *Tetap / stagnan:* [asset/area]
 * *Memburuk:* [asset/area]
 
@@ -527,7 +535,7 @@ def run_weekly_job():
     print(f"[WEEKLY] ▶ {now_wib.strftime('%Y-%m-%d %H:%M WIB')}")
     print(f"{'='*55}")
 
-    print("[1/3] 🔍 Ambil data weekly (7 hari + periode sebelumnya)...")
+    print("[1/3] 🔍 Ambil data (MAX tanggal per tabel)...")
     data = gather_weekly_data()
     for k, v in data.items():
         if isinstance(v, list):
