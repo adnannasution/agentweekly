@@ -373,7 +373,7 @@ INSTRUKSI PENTING:
 FORMAT WAJIB (ikuti persis termasuk bold, emoji, dan garis ━):
 
 *📘 WEEKLY EXECUTIVE REVIEW*
-*🗓️ Periode: [ambil dari tanggal di data]*
+
 *⏰ Disusun pada: {tgl_susun} WIB*
 
 *🏭 Ringkasan Eksekutif Mingguan*
